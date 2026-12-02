@@ -27,7 +27,8 @@ def check_seq(seq, expected_len):
     s = str(seq).strip().upper()
     if len(s) != int(expected_len):
         return False
-    for i, aa in enumerate(pad_seq(s)):
+    pad = pad_seq(s)
+    for i, aa in enumerate(pad):
         if aa == "-":
             continue
         pos = "fgabcde"[i % 7]
@@ -37,6 +38,17 @@ def check_seq(seq, expected_len):
             return False
         if pos == "f" and aa not in "SEKW":
             return False
+
+    a_core = "".join(aa for i, aa in enumerate(pad) if aa != "-" and "fgabcde"[i % 7] == "a")
+    bc = [pad[i : i + 2] for i in range(len(pad) - 1) if pad[i] != "-" and "fgabcde"[i % 7] == "b"]
+    chg = abs(s.count("K") - s.count("E"))
+    max_c = 7 if len(s) == 35 else 6
+    if a_core[0] == "N" or a_core[-1] == "N" or "N" not in a_core:
+        return False
+    if not all(x in ("AS", "SA") for x in bc) or any(bc[k] == bc[k + 1] for k in range(len(bc) - 1)):
+        return False
+    if s.count("W") != 1 or not (2 <= chg <= max_c):
+        return False
     return True
 
 
@@ -122,6 +134,8 @@ def solve_eq(c_M, pKd, warm=None, tol=1e-11):
     dim = np.outer(x_full, x_full) / Kd
     mass = x_full + dim.sum(axis=1) + np.diag(dim)
     res = float(np.max(np.abs(mass[act] - ca) / ca))
+    if res > 1e-8:
+        raise RuntimeError(f"Equilibrium did not converge: rel_res={res:.2e}")
     return x_full, res
 
 
@@ -152,6 +166,9 @@ for path in sorted(glob.glob("data/*.xlsx")):
         in_cols = {p: f"{p}_uM" for p in names if f"{p}_uM" in df_t.columns}
         out_col = [c for c in df_t.columns if c.startswith("Output_") and c.endswith("_Free_uM")][0]
         out_idx = names.index(out_col[len("Output_"):-len("_Free_uM")])
+        for p, (_, r) in zip(names, df_p.iterrows()):
+            if p not in in_cols:
+                assert np.isclose(r["Conc_OFF_uM"], r["Conc_ON_uM"], atol=1e-9)
         c_fix = np.array([0.0 if p in in_cols else float(r["Conc_OFF_uM"]) for p, (_, r) in zip(names, df_p.iterrows())])
 
         max_res = d_saved = d_exact = 0.0
@@ -180,6 +197,9 @@ for path in sorted(glob.glob("data/*.xlsx")):
     elif "Decision_Grid" in xl.sheet_names:
         df_g = xl.parse("Decision_Grid")
         ix, iy = names.index("X"), names.index("Y")
+        for p, (_, r) in zip(names, df_p.iterrows()):
+            if p not in ("X", "Y"):
+                assert np.isclose(r["Conc_Min_nM"], r["Conc_Max_nM"], atol=1e-9)
         c_fix = np.array([0.0 if p in ("X", "Y") else float(r["Conc_Min_nM"]) for p, (_, r) in zip(names, df_p.iterrows())])
         out_cols = [c for c in df_g.columns if c.startswith("Output_Free_") and c.endswith("_nM")]
         pred_col = [c for c in df_g.columns if c.startswith("Pred_Class")][0]
@@ -229,3 +249,7 @@ pd.set_option("display.width", 180)
 print(pd.DataFrame(gates).to_string(index=False))
 print()
 print(pd.DataFrame(grids).to_string(index=False))
+
+assert all(r["seq_ok"] for r in gates + grids)
+assert all(r["max_d_pKd"] < 5e-4 for r in gates + grids)
+assert all(r["max_res"] < 1e-9 for r in gates + grids)
