@@ -1,4 +1,5 @@
 import glob
+import itertools
 import re
 from pathlib import Path
 import numpy as np
@@ -13,6 +14,36 @@ INTERCEPT = -7.260991777273466
 SHIFTS = list(range(-7, 8))
 FLUSH = "-" * 50
 
+CORES = {
+    21: {"INI", "VNV", "INV", "VNI"},
+    24: {"INI", "VNV", "INV", "VNI"},
+    28: {"IINI", "INII", "VVNV", "IVNV", "VNVV", "VINI", "INNI", "VNNV"},
+    35: {"IINII", "INIII", "IIINI", "ININI", "VINIV", "VNINV"},
+}
+BC = {
+    21: ["SA", "AS", "SA"],
+    24: ["SA", "AS", "SA"],
+    28: ["AS", "SA", "AS", "SA"],
+    35: ["AS", "SA", "AS", "SA", "AS"],
+}
+ANCHORS = [
+    ("EIAALEKENAALEWEIAALEQ", "KIAALKYKNAALKKKIAALKQ", 3.10e-6),
+    ("EIAALEKENAALEWEIAALEQ", "LKQKIAALKYKNAALKKKIAALKQ", 6.40e-7),
+    ("EIAALEKENAALEWEIAALEQ", "KIAALKQKIAALKYKNAALKKKIAALKQ", 3.87e-7),
+    ("LEQEIAALEKENAALEWEIAALEQ", "KIAALKYKNAALKKKIAALKQ", 2.79e-7),
+    ("LEQEIAALEKENAALEWEIAALEQ", "LKQKIAALKYKNAALKKKIAALKQ", 5.15e-9),
+    ("LEQEIAALEKENAALEWEIAALEQ", "KIAALKQKIAALKYKNAALKKKIAALKQ", 4.74e-10),
+    ("EIAALEQEIAALEKENAALEWEIAALEQ", "KIAALKYKNAALKKKIAALKQ", 7.47e-8),
+    ("EIAALEQEIAALEKENAALEWEIAALEQ", "LKQKIAALKYKNAALKKKIAALKQ", 2.08e-10),
+    ("EIAALEKEIAALEWEIAALEQ", "KIAALKYKIAALKKKIAALKQ", 6.64e-9),
+    ("KIAALKQKIAALKYKNAALKKKIAALKQ", "KIAALKQKIAALKYKNAALKKKIAALKQ", 4.80e-5),
+    ("EVSALEKEVSALEKENSALEWEVSALEK", "KVSALKEKVSALKEKNSALKWKVSALKE", 1.40e-6),
+    ("EVSALEKEVSALEKENSALEWEVSALEK", "KIAALKEKIAALKEKNAALKWKIAALKE", 8.50e-8),
+    ("EIAALEKEIAALEKENAALEWEIAALEK", "KVSALKEKVSALKEKNSALKWKVSALKE", 7.20e-8),
+    ("EIAALEKEIAALEKENAALEWEIAALEK", "KIAALKEKIAALKEKNAALKWKIAALKE", 1.00e-10),
+]
+BANANA = (81.60262722518003, -61.35139230766126, -0.026983573718282847, 0.4952714824652137, (60.90715850262229, 95.56248405294735))
+
 
 def pad_seq(seq):
     s = str(seq).strip().upper()
@@ -25,7 +56,8 @@ def pad_seq(seq):
 
 def check_seq(seq, expected_len):
     s = str(seq).strip().upper()
-    if len(s) != int(expected_len):
+    n = int(expected_len)
+    if len(s) != n or n not in CORES:
         return False
     pad = pad_seq(s)
     for i, aa in enumerate(pad):
@@ -41,26 +73,19 @@ def check_seq(seq, expected_len):
 
     a_core = "".join(aa for i, aa in enumerate(pad) if aa != "-" and "fgabcde"[i % 7] == "a")
     bc = [pad[i : i + 2] for i in range(len(pad) - 1) if pad[i] != "-" and "fgabcde"[i % 7] == "b"]
+    f_list = [aa for i, aa in enumerate(pad) if i > 0 and aa != "-" and "fgabcde"[i % 7] == "f"]
+    w_idx = 1 if n == 21 else 2
     chg = abs(s.count("K") - s.count("E"))
-    max_c = 7 if len(s) == 35 else 6
-    if a_core[0] == "N" or a_core[-1] == "N" or "N" not in a_core:
-        return False
-    if not all(x in ("AS", "SA") for x in bc) or any(bc[k] == bc[k + 1] for k in range(len(bc) - 1)):
-        return False
-    if s.count("W") != 1 or not (2 <= chg <= max_c):
-        return False
-    return True
+    max_c = 7 if n == 35 else 6
+    return a_core in CORES[n] and bc == BC[n] and s.count("W") == 1 and f_list[w_idx] == "W" and (2 <= chg <= max_c)
 
 
 def call_cc(fn, a, b, orient):
     for o in (cc.Orientation.PARALLEL, cc.Orientation.ANTIPARALLEL):
-        try:
-            fn(FLUSH, FLUSH, [0], False, o)
-        except Exception:
-            pass
+        fn(FLUSH, FLUSH, [0], False, o)
     try:
         res = fn(a, b, SHIFTS, False, orient)
-    except Exception:
+    except (RuntimeError, ValueError, TypeError):
         res = fn(a, b, [0], False, orient)
     return float(res[0]) if isinstance(res, (tuple, list)) else float(res)
 
@@ -70,8 +95,7 @@ def predict_pkd(seq1, seq2):
 
     def raw(a, b):
         return np.array([
-            -min(call_cc(fn, a, b, cc.Orientation.PARALLEL),
-                 call_cc(fn, a, b, cc.Orientation.ANTIPARALLEL))
+            -min(call_cc(fn, a, b, cc.Orientation.PARALLEL), call_cc(fn, a, b, cc.Orientation.ANTIPARALLEL))
             for fn in MODELS
         ])
 
@@ -84,9 +108,8 @@ def solve_eq(c_M, pKd, warm=None, tol=1e-11):
     Kd = 10.0 ** (-np.asarray(pKd, dtype=float))
     Kd = 0.5 * (Kd + Kd.T)
 
-    n = len(c)
+    x_full = np.zeros(len(c))
     act = c > 0.0
-    x_full = np.zeros(n)
     if not np.any(act):
         return x_full, 0.0
 
@@ -102,7 +125,6 @@ def solve_eq(c_M, pKd, warm=None, tol=1e-11):
 
     u = np.log(x0)
     log_ca = np.log(ca)
-
     for _ in range(100):
         x = np.exp(u)
         Bx = B @ x
@@ -139,117 +161,211 @@ def solve_eq(c_M, pKd, warm=None, tol=1e-11):
     return x_full, res
 
 
+def gate_target(name, bits):
+    op = name.split("_")[0]
+    if op == "yes":
+        return int(bits[0])
+    if op == "not":
+        return int(not bits[0])
+    if op in ("or", "or3"):
+        return int(any(bits))
+    if op == "nor":
+        return int(not any(bits))
+    if op == "and":
+        return int(all(bits))
+    if op == "nand":
+        return int(not all(bits))
+    if op == "imply":
+        return int((not bits[0]) or bits[1])
+    if op == "nimply":
+        return int(bits[0] and (not bits[1]))
+    if op == "xor":
+        return int(sum(bits) == 1)
+    if op == "xnor":
+        return int(sum(bits) != 1)
+    raise ValueError(f"Unknown gate: {name}")
+
+
+def grid_target(name, x, y, max_in):
+    if name == "line":
+        return (y > x).astype(int)
+    if name == "circle":
+        return (x ** 2 + (y - max_in) ** 2 > max_in ** 2).astype(int)
+    if name == "quadratic":
+        return (y > 4.0 * x * (1.0 - x / max_in)).astype(int)
+    if name == "cubic":
+        return (y > 0.5 * max_in * (1.0 + (2.0 * x / max_in - 1.0) ** 3)).astype(int)
+    s = max_in / 200.0
+    if name == "full_circle":
+        return ((x - 100.0 * s) ** 2 + (y - 100.0 * s) ** 2 > (30.0 * s) ** 2).astype(int)
+    if name == "angle":
+        return ((y > 0.5 * x) & (y < 2.0 * x)).astype(int)
+    if name == "bandpass":
+        return ((y > 1.25 * x + 10.0 * s) & (y < 1.25 * x + 60.0 * s)).astype(int)
+    if name == "banana":
+        cx, cy, hx, ys, radii = BANANA
+        dist = np.hypot(x / s - cx - hx * (y / s), ys * (y / s - cy))
+        idx = np.searchsorted(radii, dist)
+        return np.where((idx % 2) == 1, 1, -1).astype(int)
+    raise ValueError(f"Unknown task: {name}")
+
+
+exp_pkd = np.array([-np.log10(kd) for _, _, kd in ANCHORS])
+pred_pkd = np.array([predict_pkd(s1, s2) for s1, s2, _ in ANCHORS])
+cal_r = float(np.corrcoef(exp_pkd, pred_pkd)[0, 1])
+cal_rmse = float(np.sqrt(np.mean((exp_pkd - pred_pkd) ** 2)))
+assert cal_r > 0.90 and cal_rmse < 0.65
+
 gates, grids = [], []
 
 for path in sorted(glob.glob("data/*.xlsx")):
     name = Path(path).stem
     xl = pd.ExcelFile(path)
-    df_p = xl.parse("Peptides")
-    df_m = xl.parse("Affinity_pKd")
-    df_m = df_m.set_index(df_m.columns[0])
+    assert len(xl.sheet_names) == 3 and xl.sheet_names[:2] == ["Peptides", "Affinity_pKd"]
 
-    names = list(df_p["Peptide"])
-    seqs = list(df_p["Sequence"])
-    seq_ok = len(set(seqs)) == len(seqs) and all(check_seq(s, l) for s, l in zip(seqs, df_p["Length_aa"]))
+    df_p = xl.parse("Peptides")
+    df_m = xl.parse("Affinity_pKd").set_index("pKd")
+    assert not df_p.isna().any().any() and not df_m.isna().any().any()
+
+    names, seqs = list(df_p["Peptide"]), list(df_p["Sequence"])
+    assert len(set(names)) == len(names) and len(set(seqs)) == len(seqs)
+    assert all(check_seq(s, l) for s, l in zip(seqs, df_p["Length_aa"])), f"{name}: bad sequence"
     assert list(df_m.index) == names and list(df_m.columns) == names
 
     mat_saved = df_m.to_numpy(dtype=float)
+    assert np.allclose(mat_saved, mat_saved.T, atol=1e-12)
     n = len(names)
     mat_calc = np.zeros((n, n))
     for i in range(n):
         for j in range(i, n):
             mat_calc[i, j] = mat_calc[j, i] = predict_pkd(seqs[i], seqs[j])
-    max_d_pkd = float(np.max(np.abs(mat_calc - mat_saved)))
+    d_pkd = float(np.max(np.abs(mat_calc - mat_saved)))
+    assert d_pkd < 1e-12, f"{name}: d_pKd={d_pkd:.2e}"
 
-    if "Truth_Table" in xl.sheet_names:
-        df_t = xl.parse("Truth_Table")
-        in_cols = {p: f"{p}_uM" for p in names if f"{p}_uM" in df_t.columns}
-        out_col = [c for c in df_t.columns if c.startswith("Output_") and c.endswith("_Free_uM")][0]
-        out_idx = names.index(out_col[len("Output_"):-len("_Free_uM")])
-        for p, (_, r) in zip(names, df_p.iterrows()):
+    if xl.sheet_names[2] == "Truth_Table":
+        df_t = xl.parse("Truth_Table", dtype={"State": str})
+        assert not df_t.isna().any().any()
+        in_cols = [p for p in names if f"{p}_uM" in df_t.columns]
+        out_cols = [c for c in df_t.columns if c.startswith("Output_") and c.endswith("_Free_uM")]
+        assert len(out_cols) == 1
+        out_col = out_cols[0]
+        out_name = out_col[len("Output_"):-len("_Free_uM")]
+        assert out_name.startswith("S")
+        out_idx = names.index(out_name)
+        frac_col = f"Output_{out_name}_Free_Frac"
+
+        c_off = dict(zip(names, df_p["Conc_OFF_uM"].astype(float)))
+        c_on = dict(zip(names, df_p["Conc_ON_uM"].astype(float)))
+        for p in names:
             if p not in in_cols:
-                assert np.isclose(r["Conc_OFF_uM"], r["Conc_ON_uM"], atol=1e-9)
-        c_fix = np.array([0.0 if p in in_cols else float(r["Conc_OFF_uM"]) for p, (_, r) in zip(names, df_p.iterrows())])
+                assert np.isclose(c_off[p], c_on[p], atol=1e-9)
+        c_fix = np.array([0.0 if p in in_cols else c_off[p] for p in names])
 
-        max_res = d_saved = d_exact = 0.0
-        fracs = []
+        assert len(df_t) == 2 ** len(in_cols)
+        seen_bits, d_out, d_frac, fr_e, fr_t = set(), 0.0, 0.0, [], []
         for _, row in df_t.iterrows():
             c_uM = c_fix.copy()
-            for p, col in in_cols.items():
-                c_uM[names.index(p)] = float(row[col])
+            bits = []
+            for p in in_cols:
+                v = float(row[f"{p}_uM"])
+                if np.isclose(v, c_off[p], atol=1e-9):
+                    bits.append(0)
+                elif np.isclose(v, c_on[p], atol=1e-9):
+                    bits.append(1)
+                else:
+                    raise AssertionError(f"{name}: {p}={v} mismatches Peptides")
+                c_uM[names.index(p)] = v
+            seen_bits.add(tuple(bits))
+            assert int(row["Target"]) == gate_target(name, bits), f"{name}: wrong Target"
+
             xs, r1 = solve_eq(c_uM * 1e-6, mat_saved)
             xe, r2 = solve_eq(c_uM * 1e-6, mat_calc)
-            max_res = max(max_res, r1, r2)
+            assert max(r1, r2) < 1e-9
             tab = float(row[out_col])
-            d_saved = max(d_saved, abs(xs[out_idx] * 1e6 - tab))
-            d_exact = max(d_exact, abs(xe[out_idx] * 1e6 - tab))
-            fracs.append(xe[out_idx] * 1e6 / c_uM[out_idx])
+            d_out = max(d_out, abs(xs[out_idx] * 1e6 - tab), abs(xe[out_idx] * 1e6 - tab))
+            fe, ft = xe[out_idx] * 1e6 / c_uM[out_idx], tab / c_uM[out_idx]
+            if frac_col in df_t.columns:
+                d_frac = max(d_frac, abs(fe - float(row[frac_col])))
+            fr_e.append(fe)
+            fr_t.append(ft)
 
+        assert seen_bits == set(itertools.product((0, 1), repeat=len(in_cols)))
         y = df_t["Target"].to_numpy(int)
-        fr = np.array(fracs)
-        u, v = float(np.min(fr[y == 1])), float(np.max(fr[y == 0]))
-        gates.append({
-            "gate": name, "seq_ok": seq_ok, "max_d_pKd": max_d_pkd,
-            "max_res": max_res, "max_d_saved_uM": d_saved, "max_d_exact_uM": d_exact,
-            "Delta": u - v, "Fold": u / max(v, 0.005),
-        })
+        fr_e, fr_t = np.array(fr_e), np.array(fr_t)
+        u, v = float(np.min(fr_e[y == 1])), float(np.max(fr_e[y == 0]))
+        delta, delta_t = u - v, float(np.min(fr_t[y == 1]) - np.max(fr_t[y == 0]))
+        assert d_out < 1e-6 and d_frac < 1e-6 and delta > 0 and abs(delta - delta_t) < 1e-6
+        gates.append((name, d_pkd, d_out, delta, u / max(v, 0.005)))
 
-    elif "Decision_Grid" in xl.sheet_names:
+    elif xl.sheet_names[2] == "Decision_Grid":
         df_g = xl.parse("Decision_Grid")
+        assert not df_g.isna().any().any()
         ix, iy = names.index("X"), names.index("Y")
         for p, (_, r) in zip(names, df_p.iterrows()):
             if p not in ("X", "Y"):
                 assert np.isclose(r["Conc_Min_nM"], r["Conc_Max_nM"], atol=1e-9)
         c_fix = np.array([0.0 if p in ("X", "Y") else float(r["Conc_Min_nM"]) for p, (_, r) in zip(names, df_p.iterrows())])
+        max_x = float(df_p.loc[df_p["Peptide"] == "X", "Conc_Max_nM"].iloc[0])
+        max_y = float(df_p.loc[df_p["Peptide"] == "Y", "Conc_Max_nM"].iloc[0])
+        assert np.isclose(max_x, max_y, atol=1e-9)
+
+        xv, yv = df_g["X_nM"].to_numpy(float), df_g["Y_nM"].to_numpy(float)
+        exp_ax = (np.arange(160) + 0.5) * max_x / 160.0 if name == "banana" else np.linspace(0.0, max_x, 121)
+        assert len(df_g) == len(exp_ax) ** 2
+        assert np.allclose(np.unique(xv), exp_ax, atol=1e-7) and np.allclose(np.unique(yv), exp_ax, atol=1e-7)
+
+        tab_targ = df_g["Target_Class"].to_numpy(int)
+        exp_targ = grid_target(name, xv, yv, max_x)
+        on_b = (np.abs(yv - 4.0 * xv * (1.0 - xv / max_x)) < 1e-9) if name == "quadratic" else False
+        assert np.all((tab_targ == exp_targ) | on_b), f"{name}: Target_Class mismatch"
+
         out_cols = [c for c in df_g.columns if c.startswith("Output_Free_") and c.endswith("_nM")]
         pred_col = [c for c in df_g.columns if c.startswith("Pred_Class")][0]
         p_idx = {c: names.index(c[len("Output_Free_"):-len("_nM")]) for c in out_cols}
 
-        xv, yv = df_g["X_nM"].to_numpy(float), df_g["Y_nM"].to_numpy(float)
         out_s = {c: np.zeros(len(df_g)) for c in out_cols}
         out_e = {c: np.zeros(len(df_g)) for c in out_cols}
-        max_res, ws, we = 0.0, None, None
-
+        ws, we = None, None
         for k in range(len(df_g)):
             c_nM = c_fix.copy()
             c_nM[ix], c_nM[iy] = xv[k], yv[k]
             ws, r1 = solve_eq(c_nM * 1e-9, mat_saved, warm=ws)
             we, r2 = solve_eq(c_nM * 1e-9, mat_calc, warm=we)
-            max_res = max(max_res, r1, r2)
+            assert max(r1, r2) < 1e-9
             for c, pid in p_idx.items():
-                out_s[c][k] = ws[pid] * 1e9
-                out_e[c][k] = we[pid] * 1e9
+                out_s[c][k], out_e[c][k] = ws[pid] * 1e9, we[pid] * 1e9
 
-        d_saved = max(float(np.max(np.abs(out_s[c] - df_g[c].to_numpy()))) for c in out_cols)
-        d_exact = max(float(np.max(np.abs(out_e[c] - df_g[c].to_numpy()))) for c in out_cols)
+        d_out = max(
+            max(float(np.max(np.abs(out_s[c] - df_g[c].to_numpy()))),
+                float(np.max(np.abs(out_e[c] - df_g[c].to_numpy()))))
+            for c in out_cols
+        )
         tab_pred = df_g[pred_col].to_numpy(int)
-        tab_targ = df_g["Target_Class"].to_numpy(int)
-
         if "B>A" in pred_col:
-            lo, hi = int(tab_pred.min()), int(tab_pred.max())
-            ps = np.where(out_s["Output_Free_B_nM"] > out_s["Output_Free_A_nM"], hi, lo)
-            pe = np.where(out_e["Output_Free_B_nM"] > out_e["Output_Free_A_nM"], hi, lo)
+            ps = np.where(out_s["Output_Free_B_nM"] > out_s["Output_Free_A_nM"], 1, -1)
+            pe = np.where(out_e["Output_Free_B_nM"] > out_e["Output_Free_A_nM"], 1, -1)
         else:
             m = re.search(r"A>([0-9.]+)nM", pred_col)
-            tau = float(m.group(1)) if m else 0.25 * float(xv.max())
+            assert m is not None
+            tau = float(m.group(1))
             ps = (out_s["Output_Free_A_nM"] > tau).astype(int)
             pe = (out_e["Output_Free_A_nM"] > tau).astype(int)
 
-        grids.append({
-            "task": name, "seq_ok": seq_ok, "max_d_pKd": max_d_pkd,
-            "max_res": max_res, "max_d_saved_nM": d_saved, "max_d_exact_nM": d_exact,
-            "flips_saved": int(np.sum(ps != tab_pred)),
-            "flips_exact": int(np.sum(pe != tab_pred)),
-            "acc_saved_%": float(np.mean(ps == tab_targ)) * 100.0,
-            "acc_exact_%": float(np.mean(pe == tab_targ)) * 100.0,
-        })
+        flips = max(int(np.sum(ps != tab_pred)), int(np.sum(pe != tab_pred)))
+        assert d_out < 1e-6 and flips == 0, f"{name}: d_out={d_out:.2e}, flips={flips}"
+        grids.append((name, d_pkd, d_out, flips, float(np.mean(pe == tab_targ)) * 100.0))
+    else:
+        raise ValueError(f"Unexpected sheet 3 in {path}: {xl.sheet_names}")
 
-pd.set_option("display.max_columns", None)
-pd.set_option("display.width", 180)
-print(pd.DataFrame(gates).to_string(index=False))
-print()
-print(pd.DataFrame(grids).to_string(index=False))
+print(f"anchors (n={len(ANCHORS)}): r={cal_r:.3f}, rmse={cal_rmse:.3f}\n")
+print(f"{'gate':<20s} {'d_pKd':>9s} {'d_out_uM':>10s} {'Delta':>8s} {'Fold':>7s}")
+print("-" * 58)
+for g, dp, do, dl, fl in gates:
+    print(f"{g:<20s} {dp:>9.1e} {do:>10.1e} {dl:>8.3f} {fl:>7.1f}")
 
-assert all(r["seq_ok"] for r in gates + grids)
-assert all(r["max_d_pKd"] < 5e-4 for r in gates + grids)
-assert all(r["max_res"] < 1e-9 for r in gates + grids)
+print(f"\n{'task':<20s} {'d_pKd':>9s} {'d_out_nM':>10s} {'flips':>7s} {'acc':>8s}")
+print("-" * 58)
+for t, dp, do, fl, ac in grids:
+    print(f"{t:<20s} {dp:>9.1e} {do:>10.1e} {fl:>7d} {ac:>7.2f}%")
+
+print(f"\nOK ({len(gates)} gates, {len(grids)} grids)")
