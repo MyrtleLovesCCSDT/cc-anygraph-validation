@@ -42,7 +42,18 @@ ANCHORS = [
     ("EIAALEKEIAALEKENAALEWEIAALEK", "KVSALKEKVSALKEKNSALKWKVSALKE", 7.20e-8),
     ("EIAALEKEIAALEKENAALEWEIAALEK", "KIAALKEKIAALKEKNAALKWKIAALKE", 1.00e-10),
 ]
-BANANA = (81.60262722518003, -61.35139230766126, -0.026983573718282847, 0.4952714824652137, (60.90715850262229, 95.56248405294735))
+BANANA = (
+    81.60262722518003,
+    -61.35139230766126,
+    -0.026983573718282847,
+    0.4952714824652137,
+    (60.90715850262229, 95.56248405294735),
+)
+
+
+def input_sort_key(p):
+    m = re.search(r"\d+$", p)
+    return (re.sub(r"\d+$", "", p), int(m.group()) if m else -1)
 
 
 def pad_seq(seq):
@@ -83,10 +94,7 @@ def check_seq(seq, expected_len):
 def call_cc(fn, a, b, orient):
     for o in (cc.Orientation.PARALLEL, cc.Orientation.ANTIPARALLEL):
         fn(FLUSH, FLUSH, [0], False, o)
-    try:
-        res = fn(a, b, SHIFTS, False, orient)
-    except (RuntimeError, ValueError, TypeError):
-        res = fn(a, b, [0], False, orient)
+    res = fn(a, b, SHIFTS, False, orient)
     return float(res[0]) if isinstance(res, (tuple, list)) else float(res)
 
 
@@ -105,7 +113,10 @@ def predict_pkd(seq1, seq2):
 
 def solve_eq(c_M, pKd, warm=None, tol=1e-11):
     c = np.asarray(c_M, dtype=float)
-    Kd = 10.0 ** (-np.asarray(pKd, dtype=float))
+    pKd = np.asarray(pKd, dtype=float)
+    assert np.all(np.isfinite(c)) and np.all(c >= 0.0)
+    assert np.all(np.isfinite(pKd))
+    Kd = 10.0 ** (-pKd)
     Kd = 0.5 * (Kd + Kd.T)
 
     x_full = np.zeros(len(c))
@@ -153,6 +164,7 @@ def solve_eq(c_M, pKd, warm=None, tol=1e-11):
             break
 
     x_full[act] = np.exp(u)
+    assert np.all(x_full >= 0.0) and np.all(x_full <= c * (1.0 + 1e-9) + 1e-18)
     dim = np.outer(x_full, x_full) / Kd
     mass = x_full + dim.sum(axis=1) + np.diag(dim)
     res = float(np.max(np.abs(mass[act] - ca) / ca))
@@ -227,12 +239,14 @@ for path in sorted(glob.glob("data/*.xlsx")):
     df_m = xl.parse("Affinity_pKd").set_index("pKd")
     assert not df_p.isna().any().any() and not df_m.isna().any().any()
 
-    names, seqs = list(df_p["Peptide"]), list(df_p["Sequence"])
+    names = [str(x).strip() for x in df_p["Peptide"]]
+    seqs = [str(x).strip().upper() for x in df_p["Sequence"]]
     assert len(set(names)) == len(names) and len(set(seqs)) == len(seqs)
     assert all(check_seq(s, l) for s, l in zip(seqs, df_p["Length_aa"])), f"{name}: bad sequence"
-    assert list(df_m.index) == names and list(df_m.columns) == names
+    assert [str(x).strip() for x in df_m.index] == names and [str(x).strip() for x in df_m.columns] == names
 
     mat_saved = df_m.to_numpy(dtype=float)
+    assert np.all(np.isfinite(mat_saved))
     assert np.allclose(mat_saved, mat_saved.T, atol=1e-12)
     n = len(names)
     mat_calc = np.zeros((n, n))
@@ -245,7 +259,14 @@ for path in sorted(glob.glob("data/*.xlsx")):
     if xl.sheet_names[2] == "Truth_Table":
         df_t = xl.parse("Truth_Table", dtype={"State": str})
         assert not df_t.isna().any().any()
-        in_cols = [p for p in names if f"{p}_uM" in df_t.columns]
+        assert "State" in df_t.columns
+
+        raw_in_cols = [c[:-3] for c in df_t.columns if c.endswith("_uM") and not c.startswith("Output_")]
+        assert set(raw_in_cols) <= set(names), f"{name}: unknown input columns {raw_in_cols}"
+        in_cols = sorted(raw_in_cols, key=input_sort_key)
+        exp_n_in = 1 if name.startswith(("yes_", "not_")) else (3 if name.startswith("or3_") else 2)
+        assert len(in_cols) == exp_n_in and raw_in_cols == in_cols, f"{name}: bad input cols {raw_in_cols}"
+
         out_cols = [c for c in df_t.columns if c.startswith("Output_") and c.endswith("_Free_uM")]
         assert len(out_cols) == 1
         out_col = out_cols[0]
@@ -253,16 +274,24 @@ for path in sorted(glob.glob("data/*.xlsx")):
         assert out_name.startswith("S")
         out_idx = names.index(out_name)
         frac_col = f"Output_{out_name}_Free_Frac"
+        assert frac_col in df_t.columns
 
-        c_off = dict(zip(names, df_p["Conc_OFF_uM"].astype(float)))
-        c_on = dict(zip(names, df_p["Conc_ON_uM"].astype(float)))
+        c_off_arr = df_p["Conc_OFF_uM"].to_numpy(float)
+        c_on_arr = df_p["Conc_ON_uM"].to_numpy(float)
+        assert np.all(np.isfinite(c_off_arr)) and np.all(c_off_arr >= 0.0)
+        assert np.all(np.isfinite(c_on_arr)) and np.all(c_on_arr >= 0.0)
+        c_off = dict(zip(names, c_off_arr))
+        c_on = dict(zip(names, c_on_arr))
         for p in names:
-            if p not in in_cols:
+            if p in in_cols:
+                assert c_on[p] > c_off[p], f"{name}: input {p} ON <= OFF"
+            else:
                 assert np.isclose(c_off[p], c_on[p], atol=1e-9)
+        assert c_off[out_name] > 0.0
         c_fix = np.array([0.0 if p in in_cols else c_off[p] for p in names])
 
         assert len(df_t) == 2 ** len(in_cols)
-        seen_bits, d_out, d_frac, fr_e, fr_t = set(), 0.0, 0.0, [], []
+        seen_bits, seen_states, d_out, d_frac, fr_e, fr_t = set(), set(), 0.0, 0.0, [], []
         for _, row in df_t.iterrows():
             c_uM = c_fix.copy()
             bits = []
@@ -275,6 +304,9 @@ for path in sorted(glob.glob("data/*.xlsx")):
                 else:
                     raise AssertionError(f"{name}: {p}={v} mismatches Peptides")
                 c_uM[names.index(p)] = v
+            state_str = str(row["State"]).strip()
+            assert state_str == "".join(str(b) for b in bits), f"{name}: State={state_str} != bits={bits}"
+            seen_states.add(state_str)
             seen_bits.add(tuple(bits))
             assert int(row["Target"]) == gate_target(name, bits), f"{name}: wrong Target"
 
@@ -282,14 +314,15 @@ for path in sorted(glob.glob("data/*.xlsx")):
             xe, r2 = solve_eq(c_uM * 1e-6, mat_calc)
             assert max(r1, r2) < 1e-9
             tab = float(row[out_col])
+            assert 0.0 <= tab <= c_uM[out_idx] + 1e-9
             d_out = max(d_out, abs(xs[out_idx] * 1e6 - tab), abs(xe[out_idx] * 1e6 - tab))
             fe, ft = xe[out_idx] * 1e6 / c_uM[out_idx], tab / c_uM[out_idx]
-            if frac_col in df_t.columns:
-                d_frac = max(d_frac, abs(fe - float(row[frac_col])))
+            d_frac = max(d_frac, abs(fe - float(row[frac_col])))
             fr_e.append(fe)
             fr_t.append(ft)
 
         assert seen_bits == set(itertools.product((0, 1), repeat=len(in_cols)))
+        assert len(seen_states) == 2 ** len(in_cols)
         y = df_t["Target"].to_numpy(int)
         fr_e, fr_t = np.array(fr_e), np.array(fr_t)
         u, v = float(np.min(fr_e[y == 1])), float(np.max(fr_e[y == 0]))
@@ -301,26 +334,40 @@ for path in sorted(glob.glob("data/*.xlsx")):
         df_g = xl.parse("Decision_Grid")
         assert not df_g.isna().any().any()
         ix, iy = names.index("X"), names.index("Y")
-        for p, (_, r) in zip(names, df_p.iterrows()):
+        c_min_arr = df_p["Conc_Min_nM"].to_numpy(float)
+        c_max_arr = df_p["Conc_Max_nM"].to_numpy(float)
+        assert np.all(np.isfinite(c_min_arr)) and np.all(c_min_arr >= 0.0)
+        assert np.all(np.isfinite(c_max_arr)) and np.all(c_max_arr >= 0.0)
+        for p, cmin, cmax in zip(names, c_min_arr, c_max_arr):
             if p not in ("X", "Y"):
-                assert np.isclose(r["Conc_Min_nM"], r["Conc_Max_nM"], atol=1e-9)
-        c_fix = np.array([0.0 if p in ("X", "Y") else float(r["Conc_Min_nM"]) for p, (_, r) in zip(names, df_p.iterrows())])
-        max_x = float(df_p.loc[df_p["Peptide"] == "X", "Conc_Max_nM"].iloc[0])
-        max_y = float(df_p.loc[df_p["Peptide"] == "Y", "Conc_Max_nM"].iloc[0])
-        assert np.isclose(max_x, max_y, atol=1e-9)
+                assert np.isclose(cmin, cmax, atol=1e-9)
+        c_fix = np.array([0.0 if p in ("X", "Y") else float(cmin) for p, cmin in zip(names, c_min_arr)])
+        min_x, min_y = float(c_min_arr[ix]), float(c_min_arr[iy])
+        max_x, max_y = float(c_max_arr[ix]), float(c_max_arr[iy])
+        assert np.isclose(min_x, 0.0, atol=1e-9) and np.isclose(min_y, 0.0, atol=1e-9)
+        assert max_x > 0.0 and np.isclose(max_x, max_y, atol=1e-9)
 
         xv, yv = df_g["X_nM"].to_numpy(float), df_g["Y_nM"].to_numpy(float)
         exp_ax = (np.arange(160) + 0.5) * max_x / 160.0 if name == "banana" else np.linspace(0.0, max_x, 121)
         assert len(df_g) == len(exp_ax) ** 2
-        assert np.allclose(np.unique(xv), exp_ax, atol=1e-7) and np.allclose(np.unique(yv), exp_ax, atol=1e-7)
+        gx, gy = np.meshgrid(exp_ax, exp_ax, indexing="ij")
+        ord_idx = np.lexsort((np.round(yv, 9), np.round(xv, 9)))
+        assert np.allclose(
+            np.column_stack([xv[ord_idx], yv[ord_idx]]),
+            np.column_stack([gx.ravel(), gy.ravel()]),
+            atol=1e-7,
+        ), f"{name}: incomplete or duplicate grid"
 
         tab_targ = df_g["Target_Class"].to_numpy(int)
         exp_targ = grid_target(name, xv, yv, max_x)
-        on_b = (np.abs(yv - 4.0 * xv * (1.0 - xv / max_x)) < 1e-9) if name == "quadratic" else False
-        assert np.all((tab_targ == exp_targ) | on_b), f"{name}: Target_Class mismatch"
+        on_b = (np.abs(yv - 4.0 * xv * (1.0 - xv / max_x)) < 1e-9) if name == "quadratic" else np.zeros(len(df_g), dtype=bool)
+        mismatch = tab_targ != exp_targ
+        assert np.all((~mismatch) | on_b) and int(np.sum(mismatch)) <= 4, f"{name}: Target_Class mismatch"
 
         out_cols = [c for c in df_g.columns if c.startswith("Output_Free_") and c.endswith("_nM")]
-        pred_col = [c for c in df_g.columns if c.startswith("Pred_Class")][0]
+        pred_cols = [c for c in df_g.columns if c.startswith("Pred_Class")]
+        assert len(pred_cols) == 1
+        pred_col = pred_cols[0]
         p_idx = {c: names.index(c[len("Output_Free_"):-len("_nM")]) for c in out_cols}
 
         out_s = {c: np.zeros(len(df_g)) for c in out_cols}
@@ -341,13 +388,17 @@ for path in sorted(glob.glob("data/*.xlsx")):
             for c in out_cols
         )
         tab_pred = df_g[pred_col].to_numpy(int)
-        if "B>A" in pred_col:
+        if name == "banana":
+            assert sorted(out_cols) == ["Output_Free_A_nM", "Output_Free_B_nM"]
+            assert "B>A" in pred_col
             ps = np.where(out_s["Output_Free_B_nM"] > out_s["Output_Free_A_nM"], 1, -1)
             pe = np.where(out_e["Output_Free_B_nM"] > out_e["Output_Free_A_nM"], 1, -1)
         else:
+            assert out_cols == ["Output_Free_A_nM"]
             m = re.search(r"A>([0-9.]+)nM", pred_col)
             assert m is not None
             tau = float(m.group(1))
+            assert np.isclose(tau, 50.0 * (max_x / 200.0), atol=1e-9), f"{name}: tau={tau}"
             ps = (out_s["Output_Free_A_nM"] > tau).astype(int)
             pe = (out_e["Output_Free_A_nM"] > tau).astype(int)
 
